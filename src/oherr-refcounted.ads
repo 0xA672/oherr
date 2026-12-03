@@ -11,9 +11,16 @@ with System.Atomic_Counters;
 --  platform, instead of only on targets where GNAT substitutes its
 --  reference-counted holder.
 --
---  The counter is atomic, so distinct Result copies may be used from distinct
---  tasks.  As for any object with mutable parts, one Result object itself
---  must not be touched concurrently without external synchronization.
+--  Two allocations are made per payload: one control block (reference count
+--  plus the element pointer) and one element object.  Ada cannot put an
+--  indefinite element inside the control block, because a record component
+--  needs a definite subtype.
+--
+--  Both the reference count and the diagnostic counters are atomic, so
+--  distinct Result copies may be used from distinct tasks -- including
+--  concurrent Err construction.  As for any object with mutable parts, one
+--  Result object itself must not be touched concurrently without external
+--  synchronization.
 generic
    type Element_Type (<>) is private;
 package Oherr.Refcounted is
@@ -26,18 +33,18 @@ package Oherr.Refcounted is
 
    function Is_Empty (P : Payload) return Boolean;
    function To_Payload (E : Element_Type) return Payload;
-   --  Allocates exactly one payload.  This is the only operation that
-   --  allocates.
+   --  Allocates one payload.  This is the only operation that allocates.
 
    function Element (P : Payload) return Element_Type;
    --  A copy of the payload.  Raises Constraint_Error when P is Empty;
    --  callers test Is_Empty first.
 
-   function Same (L, R : Payload) return Boolean;
-   --  True when both refer to the same payload object (O(1) equality hook).
+   function Allocations return Natural;
+   --  Number of payloads allocated by this instantiation.
 
-   Allocations : Natural := 0;
-   --  Number of payloads allocated by this instantiation.  Diagnostic only.
+   function Releases return Natural;
+   --  Number of control blocks released, i.e. payloads that reached a zero
+   --  reference count.  Allocations - Releases is the number still alive.
 
 private
 

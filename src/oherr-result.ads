@@ -35,8 +35,9 @@ package Oherr.Result is
    --  Expect_Err) when the requested variant is absent.
    Unwrap_Error : exception;
 
-   --  Raised by operations that need the error payload when there is none:
-   --  a Result that was never initialized, or one built by Ok.
+   --  Raised by operations that need the error payload when there is none,
+   --  which can only happen for a Result that was never initialized (the
+   --  Absent state).  Asking an Ok Result for its error raises Unwrap_Error.
    Invalid_Result : exception;
 
    ---------------
@@ -122,16 +123,24 @@ package Oherr.Result is
    ----------------
    --  For tests and benchmarks only; not part of the value semantics.
 
-   function Error_Allocations return Natural;
+   function Payloads_Created return Natural;
    --  Number of error payloads allocated on the heap by this instantiation.
+   --  A heap payload costs two allocations: a control block and the element.
+
+   function Payloads_Released return Natural;
+   --  Number of error payloads freed again, i.e. payloads whose reference
+   --  count reached zero.  Payloads_Created - Payloads_Released is the
+   --  number still alive.
 
    function Payload_Is_Inline (R : Result) return Boolean;
    --  True when R is an error whose payload lives inside the Result.
 
+   pragma Inline (Ok);
    pragma Inline (Is_Ok);
    pragma Inline (Is_Err);
    pragma Inline (Unwrap);
    pragma Inline (Unwrap_Or);
+   pragma Inline ("=");
 
 private
 

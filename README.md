@@ -5,8 +5,10 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](./LICENSE)
 [![Ada](https://img.shields.io/badge/Language-Ada-00a2e1?logo=Ada)](https://www.ada-lang.io/)
 
-Requires an Ada 2012 (or later) compiler; developed and tested with GNAT 16.1
-in `-gnat2022` mode. No dependencies beyond the standard library.
+Requires an Ada 2012 (or later) compiler. The library calls GNAT's runtime
+unit `System.Atomic_Counters` for its atomic reference count, so GNAT is
+required today; everything else is standard Ada. Developed and tested with
+GNAT 16.1 (library at Ada 2012, test project in `-gnat2022` mode).
 
 # Usage – Instantiation
 
@@ -187,7 +189,9 @@ If `R` is success, returns `Ok (F (Value))`. Otherwise propagates the error
 unchanged.
 
 **`function Map_Err (R : Result; F : not null access function (Error : Error_Type) return Error_Type) return Result`**
-If `R` is an error, returns `Err (F (Error))`. Otherwise returns `R` unchanged.
+If `R` is an error, returns `Err (F (Error))`. If `R` is a success, returns `R`
+unchanged. An uninitialized `Result` has no error to transform, so it raises
+`Invalid_Result`.
 
 **`function And_Then (R : Result; F : not null access function (Value : Success_Type) return Result) return Result`**
 Chains a fallible operation. If `R` is success, returns `F (Value)`.
@@ -209,15 +213,22 @@ Pattern matching on the result. Calls `Ok_Handler` with the success value, or
 **`function "=" (L, R : Result) return Boolean`**
 `Ok = Ok` when the success values are equal; `Err = Err` when the error values
 are equal; `Ok /= Err`. Two uninitialized `Result`s are equal to each other,
-and an uninitialized `Result` never equals an `Err` `Result`. Comparing two
-results that share one payload is O(1).
+and an uninitialized `Result` never equals an `Err` `Result`. Comparison always
+goes through the generic `"="`, even when the two results share one payload, so
+an `"="` that is not reflexive (on `Float`, where `NaN /= NaN`, for instance)
+is honoured.
 
 ## Diagnostics
 
 For tests and benchmarks only; not part of the value semantics.
 
-**`function Error_Allocations return Natural`**
-Number of error payloads this instantiation has allocated on the heap.
+**`function Payloads_Created return Natural`**
+Number of error payloads this instantiation has allocated on the heap. A heap
+payload costs two allocations: a control block and the element object.
+
+**`function Payloads_Released return Natural`**
+Number of payloads freed again, i.e. payloads whose reference count reached
+zero. `Payloads_Created - Payloads_Released` is the number still alive.
 
 **`function Payload_Is_Inline (R : Result) return Boolean`**
 `True` when `R` is an error whose payload lives inside the `Result` itself.
@@ -231,9 +242,12 @@ Number of error payloads this instantiation has allocated on the heap.
   the `Result` has none: an uninitialized object, or `Is_Err_And` / `Match` /
   `Map_Err` / `Unwrap_Err` on a `Result` that was never given a value.
 
-The combinators (`Map`, `Map_Err`, `And_Then`, `Or_Else`, `Or_Else_Lazy`,
-`Match`, `Is_Ok`, `Is_Err`, `Is_Ok_And`) raise nothing themselves. They do
-propagate exceptions raised by your callbacks, unchanged.
+For a `Result` that holds a value or an error, the combinators raise nothing
+themselves; they propagate exceptions raised by your callbacks unchanged. The
+exception is the uninitialized state: `Map_Err`, `Match` and `Is_Err_And` need
+the error payload, so they raise `Invalid_Result` there. `Map`, `And_Then`,
+`Or_Else`, `Or_Else_Lazy`, `Is_Ok` and `Is_Err` treat the uninitialized state
+as a plain error and propagate it.
 
 **Exceptions are per-instantiation.** Each instantiation declares its own
 `Unwrap_Error` and `Invalid_Result`, and they are distinct types at runtime.
@@ -268,8 +282,9 @@ R := Err ("x");  --  fine
 
 # Storage and performance
 
-`Result` is a by-reference composite, so parameters and function results are
-passed by reference and function returns are built in place:
+`Result` is a by-reference composite (RM 6.2: it has a component of a
+by-reference type, the controlled payload), so parameters and function results
+are passed by reference and function returns are built in place:
 `R := And_Then (Map (R, F'Access), G'Access)` performs no intermediate copy on
 the success path, and the variant branch is a single flag test. Do not wrap
 `Result` in `access` to "avoid copying" — it does not copy. `Ok`, `Is_Ok`,
@@ -278,13 +293,21 @@ the success path, and the variant branch is a single flag test. Do not wrap
 
 ## Heap storage (default, `Max_Inline_Error_Size => 0`)
 
-One allocation per `Err`; the payload is reference counted, so **copying an
-error-carrying `Result` allocates nothing**. Rust's `Result<_, Box<E>>` would
-clone or borrow; here the copy shares an immutable payload, which is
-unobservable through this API (there is no way to mutate a payload).
+Two allocations per heap-stored `Err`: one control block (atomic reference
+count plus element pointer) and one element object — Ada cannot put an
+indefinite element inside the control block, since a record component needs a
+definite subtype. **Copying an error-carrying `Result` allocates nothing**: the
+copy shares the payload behind a refcount bump. Rust's `Result<_, Box<E>>`
+would clone or borrow.
+
+Sharing is invisible through the API because nothing hands out a mutable view
+of a payload: `Unwrap_Err` and `Match` produce copies. If `Error_Type` itself
+contains access values, those copies share the pointees, so mutating a pointee
+is observable — exactly as it would be with any Ada assignment of that type.
 
 The count is atomic (`System.Atomic_Counters`, a GNAT runtime unit), so
-distinct copies may be used from distinct tasks.
+distinct copies may be used from distinct tasks, including constructing errors
+concurrently.
 
 ## Inline storage (`Max_Inline_Error_Size => N`, N > 0)
 
@@ -298,20 +321,20 @@ package Small_Result is new Oherr.Result
 ```
 
 Measured with `tests/oherr_bench.adb` (200_000 iterations, GNAT 16.1, `-O2`,
-x86-64):
+x86-64). Each case reports its own payload-allocation count:
 
 | Case | Heap storage | Inline storage (64 B) |
 |------|--------------|------------------------|
-| `Err` + read back | 200_001 allocations | **0 allocations** |
-| per-operation time | ~140 ns | ~148 ns |
-| copy of an `Err` | refcount bump | byte copy |
+| `Err` + read back | 82 ns/op, 200_000 payloads (400_000 mallocs) | 99 ns/op, **0 allocations** |
+| copy of an `Err` | 27 ns/op, 0 allocations | 12 ns/op, 0 allocations |
+| `Ok` + `Map` + `And_Then` | 72 ns/op, 0 allocations | — |
 
-The reproducible difference is the **allocation count**, not speed: with a
-small 64-byte buffer the serialization and reconstruction cost about what one
-malloc/free costs, and the two strategies' timings were within run-to-run
-noise. Choose inline storage when *not allocating* matters (hard real-time,
-no-heap profiles, allocator contention), not expecting a speedup. A larger N
-trades `Result` size for fewer spills; the harness is there to tune it.
+The reproducible difference is the **allocation count**, not speed: constructing
+and reading back a small error through `'Output`/`'Input` costs slightly more
+than two mallocs here, and only the copy case is clearly faster. Choose inline
+storage when *not allocating* matters (hard real-time, no-heap profiles,
+allocator contention), not when chasing throughput. A larger N trades `Result`
+size for fewer spills; run the harness to tune it on your target.
 
 Inline storage has a real semantic cost: `'Output`/`'Input` is a faithful copy
 only for types whose stream attributes preserve value semantics. It is **not**
@@ -323,10 +346,11 @@ type's own assignment.
 # Thread safety
 
 `Result` has value semantics. Distinct copies may be used from distinct tasks:
-the payload reference count is atomic, and no other state is shared. As for any
-object with mutable parts, a *single* `Result` object must not be accessed
-concurrently without external synchronization. With inline storage the payload
-is a byte buffer inside the object, so copies share nothing at all.
+the payload reference count and the diagnostic counters are atomic, and no
+other state is shared, so building and copying errors concurrently is safe. As
+for any object with mutable parts, a *single* `Result` object must not be
+accessed concurrently without external synchronization. With inline storage the
+payload is a byte buffer inside the object, so copies share nothing at all.
 
 # Building and testing
 
@@ -336,7 +360,10 @@ alr test            # builds tests/oherr_tests.gpr and runs the driver
 ```
 
 `alr test` runs the actions declared in `alire.toml`; they go through
-`alr exec` so the toolchain is found even when it is not on your PATH.
+`alr exec` so the toolchain is found even when it is not on your PATH. The test
+project compiles `../src` directly, so it needs neither a prior `alr build` nor
+Alire's generated config project — it also builds with plain `gprbuild` on a
+clean checkout.
 
 The driver is self-contained (no framework dependency) and exits non-zero when
 a check fails:
@@ -351,9 +378,12 @@ large indefinite payloads, controlled-type copy/finalization, allocation
 counts for both storage strategies, inline spill-over, and copying an error
 payload into another task.
 
-The benchmark is a second main in the same project:
+The benchmark is a second main in the same project; build it with the
+optimization level you care about, since the default project switches do not
+set one:
 
 ```sh
+gprbuild -P tests/oherr_tests.gpr -cargs -O2
 ./tests/bin/oherr_bench
 ```
 
@@ -373,7 +403,7 @@ The benchmark is a second main in the same project:
 
 Licensed under either of
 
-- MIT License
-- Apache License, Version 2.0
+- MIT License — see [LICENSE](./LICENSE)
+- Apache License, Version 2.0 — see [LICENSE-APACHE](./LICENSE-APACHE)
 
 at your option.

@@ -3,6 +3,7 @@
 --  the access types -- the case that used to be illegal with named
 --  access-to-subprogram formal types (review finding C1).
 with Ada.Finalization;
+with Oherr.Refcounted;
 with Oherr.Result;
 
 package Test_Instances is
@@ -35,5 +36,30 @@ package Test_Instances is
    --  Inline storage: errors up to 64 stream elements live inside Result.
    package Inline_Result is new Oherr.Result
      (Integer, String, Max_Inline_Error_Size => 64);
+
+   --  An "=" that never reports equality.  Used to prove that Result's "="
+   --  always goes through the generic "=", even when two results share one
+   --  payload (no identity shortcut).
+   --  An "=" that never reports equality.  It still inspects both operands,
+   --  so the profile stays a genuine equality function.
+   function Never_Equal (L, R : Integer) return Boolean is
+     (L /= R and then L = R);
+
+   package Never_Equal_Result is new Oherr.Result
+     (Integer, Integer, Never_Equal, Never_Equal);
+
+   --  Inline capacity exactly one Integer image wide, so the image fits with
+   --  zero slack.
+   package Exact_Result is new Oherr.Result
+     (Integer, Integer, Max_Inline_Error_Size => Integer'Size / 8);
+
+   --  An error type whose 'Output writes no bytes at all.
+   type Nothing is null record;
+
+   package Nothing_Result is new Oherr.Result
+     (Integer, Nothing, Max_Inline_Error_Size => 8);
+
+   --  The storage unit itself, for release accounting.
+   package String_Payloads is new Oherr.Refcounted (String);
 
 end Test_Instances;

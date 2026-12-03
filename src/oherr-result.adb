@@ -82,15 +82,24 @@ package body Oherr.Result is
       Item : out Stream_Element_Array;
       Last : out Stream_Element_Offset)
    is
-      First : constant Stream_Element_Offset := S.Pos + 1;
+      --  RM 13.13.1(8): a stream Read must transfer items up to the end of
+      --  the stream and report the short count, not signal an error.  An
+      --  Error_Type whose 'Input reads to the end of the stream therefore
+      --  works instead of getting an undocumented Program_Error.
+      Available : constant Stream_Element_Offset :=
+        Stream_Element_Offset'Max (0, S.Length - S.Pos);
+      Count     : constant Stream_Element_Offset :=
+        Stream_Element_Offset'Min (Item'Length, Available);
    begin
-      if S.Pos + Item'Length > S.Length then
-         raise Program_Error with "Oherr: truncated inline payload";
+      if Count = 0 then
+         Last := Item'First - 1;
+         return;
       end if;
 
-      Item := S.Buf (First .. First + Item'Length - 1);
-      Last := Item'Last;
-      S.Pos := S.Pos + Item'Length;
+      Item (Item'First .. Item'First + Count - 1) :=
+        S.Buf (S.Pos + 1 .. S.Pos + Count);
+      Last := Item'First + Count - 1;
+      S.Pos := S.Pos + Count;
    end Read;
 
    ----------------
@@ -344,13 +353,11 @@ package body Oherr.Result is
          return L.Value = R.Value;
       elsif L.Site = Absent or else R.Site = Absent then
          return L.Site = R.Site;
-      elsif L.Site = Spilled
-        and then R.Site = Spilled
-        and then Payloads.Same (L.Heap, R.Heap)
-      then
-         return True;
       else
-         --  Covers inline versus heap storage of the same value.
+         --  Always compare through the generic "=".  Sharing one payload is
+         --  not a licence to skip it: an "=" that is not reflexive (Float and
+         --  NaN, for example) must still report inequality, and an "=" that
+         --  distinguishes two structurally equal objects must still say so.
          return Error_Of (L) = Error_Of (R);
       end if;
    end "=";
@@ -359,7 +366,9 @@ package body Oherr.Result is
    --  Diagnostics
    -----------------
 
-   function Error_Allocations return Natural is (Payloads.Allocations);
+   function Payloads_Created return Natural is (Payloads.Allocations);
+
+   function Payloads_Released return Natural is (Payloads.Releases);
 
    function Payload_Is_Inline (R : Result) return Boolean is
      (R.Site = In_Line);

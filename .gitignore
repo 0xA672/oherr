@@ -9,4 +9,3 @@ tests/bin/
 *.o
 *.exe
 *.out
-test_oh_err*

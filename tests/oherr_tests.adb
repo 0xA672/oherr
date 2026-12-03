@@ -427,21 +427,21 @@ procedure Oherr_Tests is
    procedure Test_Heap_Storage is
    begin
       declare
-         Before : constant Natural := Error_Allocations;
+         Before : constant Natural := Payloads_Created;
          R      : constant Result := Err ("boom");
       begin
-         Check (Error_Allocations = Before + 1,
+         Check (Payloads_Created = Before + 1,
                 "Err allocates exactly one payload");
          Check (not Payload_Is_Inline (R),
                 "the default instantiation stores errors on the heap");
 
          declare
-            K  : constant Natural := Error_Allocations;
+            K  : constant Natural := Payloads_Created;
             R2 : constant Result := R;
             R3 : constant Result := R;
             pragma Unreferenced (R2, R3);
          begin
-            Check (Error_Allocations = K,
+            Check (Payloads_Created = K,
                    "copying an Err allocates nothing");
             Check (Unwrap_Err (R) = "boom",
                    "the payload survives sharing");
@@ -449,22 +449,22 @@ procedure Oherr_Tests is
       end;
 
       declare
-         Before : constant Natural := Error_Allocations;
+         Before : constant Natural := Payloads_Created;
          R      : constant Result := Ok (5);
          pragma Unreferenced (R);
       begin
-         Check (Error_Allocations = Before, "Ok allocates nothing");
+         Check (Payloads_Created = Before, "Ok allocates nothing");
       end;
 
       declare
-         Before : constant Natural := Error_Allocations;
+         Before : constant Natural := Payloads_Created;
          R      : constant Result := Err ("keep");
       begin
          declare
             Mapped : constant Result := Map (R, Double'Access);
             pragma Unreferenced (Mapped);
          begin
-            Check (Error_Allocations = Before + 1,
+            Check (Payloads_Created = Before + 1,
                    "Map on Err allocates nothing (propagation only)");
          end;
       end;
@@ -475,15 +475,15 @@ procedure Oherr_Tests is
    -----------------------------------------------
 
    procedure Test_Inline_Storage is
-      Before : constant Natural := Inline_Result.Error_Allocations;
+      Before : constant Natural := Inline_Result.Payloads_Created;
       R      : constant Inline_Result.Result := Inline_Result.Err ("boom");
    begin
       Check (Inline_Result.Payload_Is_Inline (R),
              "a small error is stored inside the Result");
-      Check (Inline_Result.Error_Allocations = Before,
+      Check (Inline_Result.Payloads_Created = Before,
              "an inline Err allocates nothing");
       Check (Inline_Result.Unwrap_Err (R) = "boom",
-             "an inline error round-trips through 'Write/'Input");
+             "an inline error round-trips through 'Output/'Input");
       Check (Inline_Result."=" (Inline_Result.Err ("boom"), R),
              "inline errors compare equal");
       Check (not Inline_Result."=" (Inline_Result.Err ("bam"), R),
@@ -502,12 +502,12 @@ procedure Oherr_Tests is
 
    procedure Test_Inline_Spill is
       Big    : constant String (1 .. 4096) := [others => 'y'];
-      Before : constant Natural := Inline_Result.Error_Allocations;
+      Before : constant Natural := Inline_Result.Payloads_Created;
       R      : constant Inline_Result.Result := Inline_Result.Err (Big);
    begin
       Check (not Inline_Result.Payload_Is_Inline (R),
              "an oversized error spills to the heap");
-      Check (Inline_Result.Error_Allocations = Before + 1,
+      Check (Inline_Result.Payloads_Created = Before + 1,
              "a spilled Err allocates exactly one payload");
       Check (Inline_Result.Unwrap_Err (R) = Big,
              "a spilled error round-trips");
@@ -539,6 +539,145 @@ procedure Oherr_Tests is
              "the original payload survives the task's copy");
    end Test_Cross_Task;
 
+   -------------------------------------------------
+   --  Documented edge cases (round-1 review gaps)
+   -------------------------------------------------
+
+   procedure Test_Unwrap_Err_On_Ok is
+   begin
+      begin
+         declare
+            V : constant String := Unwrap_Err (Ok (1));
+            pragma Unreferenced (V);
+         begin
+            Check (False, "Unwrap_Err on Ok (no exception)");
+         end;
+      exception
+         when Unwrap_Error =>
+            Check (True, "Unwrap_Err on Ok raises Unwrap_Error");
+      end;
+   end Test_Unwrap_Err_On_Ok;
+
+   procedure Test_Absent_Propagation is
+      Unset : Result;
+   begin
+      Check (not Payload_Is_Inline (Unset),
+             "an uninitialized Result has no inline payload");
+      Check (not Payload_Is_Inline (Ok (1)),
+             "an Ok Result has no inline payload");
+
+      Check (Map (Unset, Double'Access) = Unset,
+             "Map propagates the absent state");
+      Check (And_Then (Unset, Reject_Odd'Access) = Unset,
+             "And_Then propagates the absent state");
+      Check (Or_Else (Unset, Ok (7)) = Ok (7),
+             "Or_Else takes the default on the absent state");
+      Check (Or_Else_Lazy (Unset, Default_Result'Access) = Ok (2),
+             "Or_Else_Lazy takes the default on the absent state");
+
+      begin
+         declare
+            M : constant Result := Map_Err (Unset, Always_Bang'Access);
+            pragma Unreferenced (M);
+         begin
+            Check (False, "Map_Err on uninitialized (no exception)");
+         end;
+      exception
+         when Invalid_Result =>
+            Check (True, "Map_Err on uninitialized raises Invalid_Result");
+      end;
+
+      begin
+         Check (Is_Err_And (Unset, Is_Long'Access),
+                "Is_Err_And on uninitialized (no exception)");
+      exception
+         when Invalid_Result =>
+            Check (True, "Is_Err_And on uninitialized raises Invalid_Result");
+      end;
+   end Test_Absent_Propagation;
+
+   procedure Test_Per_Instance_Invalid_Result is
+      Got_Other : Boolean := False;
+      Unset     : Other_Result.Result;
+   begin
+      begin
+         declare
+            V : constant String := Other_Result.Unwrap_Err (Unset);
+            pragma Unreferenced (V);
+         begin
+            Check (False, "Other_Result.Unwrap_Err on uninitialized (none)");
+         end;
+      exception
+         when Other_Result.Invalid_Result =>
+            Got_Other := True;
+         when Test_Result.Invalid_Result =>
+            Check (False, "wrong instance's Invalid_Result was raised");
+      end;
+
+      Check (Got_Other, "each instantiation has its own Invalid_Result");
+   end Test_Per_Instance_Invalid_Result;
+
+   procedure Test_Equality_Is_Always_Value_Based is
+      R  : constant Never_Equal_Result.Result := Never_Equal_Result.Err (1);
+      R2 : constant Never_Equal_Result.Result := R;
+   begin
+      --  R and R2 share one payload object.  Equality must still ask the
+      --  generic "=", which here never reports equality.
+      Check (not Never_Equal_Result."=" (R, R2),
+             "a shared payload still goes through the generic ""=""");
+   end Test_Equality_Is_Always_Value_Based;
+
+   procedure Test_Inline_Exact_Capacity is
+      R : constant Exact_Result.Result := Exact_Result.Err (1234);
+   begin
+      Check (Exact_Result.Payload_Is_Inline (R),
+             "an image exactly as wide as the capacity stays inline");
+      Check (Exact_Result.Unwrap_Err (R) = 1234,
+             "an exactly-capacity image round-trips");
+   end Test_Inline_Exact_Capacity;
+
+   procedure Test_Zero_Byte_Image is
+      R : constant Nothing_Result.Result :=
+        Nothing_Result.Err (Nothing'(null record));
+   begin
+      Check (Nothing_Result.Payload_Is_Inline (R),
+             "an error whose 'Output writes nothing is inline");
+      Check (Nothing_Result.Is_Err (R),
+             "a zero-byte image is still an error");
+      Check (Nothing_Result."=" (R, Nothing_Result.Err (Nothing'(null record))),
+             "zero-byte-image errors compare equal");
+
+      declare
+         V : constant Nothing := Nothing_Result.Unwrap_Err (R);
+         pragma Unreferenced (V);
+      begin
+         Check (True, "a zero-byte image round-trips");
+      end;
+   end Test_Zero_Byte_Image;
+
+   procedure Test_Payload_Release is
+      Before_Alloc   : constant Natural := String_Payloads.Allocations;
+      Before_Release : constant Natural := String_Payloads.Releases;
+   begin
+      declare
+         P : constant String_Payloads.Payload :=
+           String_Payloads.To_Payload ("payload");
+         Q : constant String_Payloads.Payload := P;
+      begin
+         Check (String_Payloads.Allocations = Before_Alloc + 1,
+                "one payload object allocated");
+         Check (String_Payloads.Releases = Before_Release,
+                "the block stays alive while a copy exists");
+         Check (String_Payloads.Element (Q) = "payload",
+                "the shared payload is readable through a copy");
+      end;
+
+      --  This is the assertion the controlled-element counters cannot make:
+      --  the block is actually released when the last reference dies.
+      Check (String_Payloads.Releases = Before_Release + 1,
+             "the last reference releases the block (no leak)");
+   end Test_Payload_Release;
+
 begin
    Test_Constructors;
    Test_Extracting;
@@ -556,6 +695,13 @@ begin
    Test_Inline_Storage;
    Test_Inline_Spill;
    Test_Cross_Task;
+   Test_Unwrap_Err_On_Ok;
+   Test_Absent_Propagation;
+   Test_Per_Instance_Invalid_Result;
+   Test_Equality_Is_Always_Value_Based;
+   Test_Inline_Exact_Capacity;
+   Test_Zero_Byte_Image;
+   Test_Payload_Release;
 
    Put_Line ("Checks:" & Natural'Image (Checks)
              & "  Failures:" & Natural'Image (Failures));

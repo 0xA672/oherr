@@ -5,35 +5,43 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](./LICENSE)
 [![Ada](https://img.shields.io/badge/Language-Ada-00a2e1?logo=Ada)](https://www.ada-lang.io/)
 
+Requires an Ada 2012 (or later) compiler; developed and tested with GNAT 16.1
+in `-gnat2022` mode. No dependencies beyond the standard library.
+
 # Usage – Instantiation
 
-Because `Oh_Err` is generic, you must instantiate it with your concrete types first.
+The functional unit is the generic child package `Oherr.Result`, so a with
+clause mirrors the crate name. Because it is generic, instantiate it with your
+concrete types first:
 
 ```ada
-with Oh_Err;
+with Oherr.Result;
 
-package Integer_Result is new Oh_Err
+package Integer_Result is new Oherr.Result
   (Success_Type => Integer,
    Error_Type   => String);
 
 -- Now use Integer_Result.Result, Integer_Result.Ok, etc.
 ```
 
-For readability,you can rename this instantiation:
+For readability, you can rename this instantiation:
 
 ```ada
-package Result_Int is new Oh_Err (Integer, String);
+package Result_Int is new Oherr.Result (Integer, String);
 use Result_Int;
 ```
+
+An instantiation declared at library level is the most useful form: it gives
+one `Result` type (and one `Unwrap_Error`) shared by every unit that needs it.
 
 ## Quick Start
 
 ```ada
 with Ada.Text_IO; use Ada.Text_IO;
-with Oh_Err;
+with Oherr.Result;
 
 procedure Demo is
-   package Int_Result is new Oh_Err (Integer, String);
+   package Int_Result is new Oherr.Result (Integer, String);
    use Int_Result;
 
    function Parse_Int (S : String) return Result is
@@ -55,16 +63,23 @@ procedure Demo is
 
    R : Result := Parse_Int ("4");
 begin
-   -- Chain with And_Then (Success_Binder)
-   R := R.And_Then (Double_If_Even'Access);
+   --  Chain with And_Then.  Callbacks are anonymous access-to-subprogram
+   --  parameters, so local subprograms like Double_If_Even are legal here.
+   R := And_Then (R, Double_If_Even'Access);
 
-   -- Unwrap or handle error
-   Put_Line ("Value: " & Integer'Image (R.Unwrap));
+   --  Unwrap or handle the error
+   Put_Line ("Value: " & Integer'Image (Unwrap (R)));
 exception
    when Unwrap_Error =>
       Put_Line ("Something went wrong!");
 end Demo;
 ```
+
+> **Prefix notation:** `R.And_Then (F'Access)` requires `Result` to be a tagged
+> type, so it is only accepted with GNAT's `-gnatX` switch. The library keeps
+> `Result` untagged (no dispatch, no tag assignment on copy), so call the
+> combinators in normal call notation, or nest them:
+> `Unwrap (And_Then (Map (R, F'Access), G'Access))`.
 
 # API Reference
 
@@ -74,72 +89,291 @@ end Demo;
 generic
    type Success_Type is private;
    type Error_Type (<>) is private;
-package Oh_Err is ...
+   with function "=" (L, R : Success_Type) return Boolean is <>;
+   with function "=" (L, R : Error_Type) return Boolean is <>;
+   Max_Inline_Error_Size : Ada.Streams.Stream_Element_Count := 0;
+package Oherr.Result is ...
 ```
 
-Your chosen types become `Success_Type` and `Error_Type` inside the instantiation.
-> `Error_Type` can be indefinite (e.g., `String`), thanks to the `(<>)` marker.
+The two `"="` formals use `is <>`, so they default to the visible `"="` of the
+actual types. A type whose `"="` is not directly visible (or a limited type)
+needs an explicit actual — the Ada analogue of Rust requiring `PartialEq`.
+
+`Max_Inline_Error_Size` selects the error storage strategy; see
+[Storage and performance](#storage-and-performance). The default (`0`) puts
+every error payload on the heap behind a reference count.
+
+Contract details that Ada cannot express formally, but that the implementation
+enforces or relies on:
+
+| Rule | Why |
+|------|-----|
+| `Success_Type` must be **definite** | It is held in a plain record component. An indefinite actual (e.g. `String`) is rejected when that component is elaborated, not cleanly at instantiation. |
+| `Error_Type` may be **indefinite** (e.g. `String`), but must be **non-limited** | It is stored behind an access value, and inline storage needs `'Output`/`'Input`. |
+| Avoid task- or protected-containing error types | Payload copies and `'Output`/`'Input` are not defined sensibly for them. |
 
 ## Main types
 
 | Name | Description |
 |------|-------------|
-| `Result` | A discriminated record that holds either a `Success_Type` value (when `Success = True`) or an `Error_Type` error (when `Success = False`). Constructed via `Ok` or `Err`. |
-| `Success_Mapper` | Access type: `access function (Value : Success_Type) return Success_Type` |
-| `Success_Binder` | Access type: `access function (Value : Success_Type) return Result` |
+| `Result` | A discriminated record holding either a `Success_Type` value (`Success = True`) or an `Error_Type` error (`Success = False`). Constructed via `Ok` or `Err`. |
+| `Unwrap_Error` | Exception raised when an extracting operation asks for the variant that is not there. |
+| `Invalid_Result` | Exception raised when an operation needs the error payload and there is none (uninitialized `Result`). |
+
+Callbacks are *anonymous* access-to-subprogram parameters, declared
+`not null access function ...`. Two consequences worth knowing:
+
+* local (nested) subprograms may be passed directly — named
+  access-to-subprogram types would have required them to be library-level;
+* passing `null` is a compile-time error, so no combinator can fault on a null
+  callback.
+
+If you need to *store* a callback rather than pass it, declare your own
+`access all function` type and wrap the call. The library does not export
+reusable callback types, because a named access type declared at library level
+cannot designate a nested subprogram.
 
 ## Constructors
 
-**`function Ok (Value : Success_Type) return Result`**  
+**`function Ok (Value : Success_Type) return Result`**
 Create a successful `Result` containing `Value`.
 
-**`function Err (Error : Error_Type) return Result`**  
+**`function Err (Error : Error_Type) return Result`**
 Create an error `Result` containing `Error`.
 
 ## Checkers
 
-**`function Is_Ok (R : Result) return Boolean`**  
+**`function Is_Ok (R : Result) return Boolean`**
 Returns `True` if `R` holds a success value.
 
-**`function Is_Err (R : Result) return Boolean`**  
-Returns `True` if `R` holds an error.
+**`function Is_Err (R : Result) return Boolean`**
+Returns `True` if `R` holds an error (including the uninitialized state).
+
+**`function Is_Ok_And (R : Result; Pred : not null access function (Value : Success_Type) return Boolean) return Boolean`**
+`True` only if `R` is `Ok` **and** `Pred` accepts the value.
+
+**`function Is_Err_And (R : Result; Pred : not null access function (Error : Error_Type) return Boolean) return Boolean`**
+`True` only if `R` is `Err` **and** `Pred` accepts the error. Raises
+`Invalid_Result` for an uninitialized `Result`.
 
 ## Extracting values
 
-**`function Unwrap (R : Result) return Success_Type`**  
-Returns the contained success value.  
-Raises `Unwrap_Error` if `R` is an error.
+**`function Unwrap (R : Result) return Success_Type`**
+Returns the contained success value. Raises `Unwrap_Error` (with a message) if
+`R` is an error or uninitialized.
 
-**`function Unwrap_Or (R : Result; Default : Success_Type) return Success_Type`**  
-Returns the success value if `Is_Ok(R)`, otherwise returns `Default`.
+**`function Unwrap_Or (R : Result; Default : Success_Type) return Success_Type`**
+Returns the success value if `Is_Ok (R)`, otherwise returns `Default`.
+`Default` is evaluated eagerly at the call site.
+
+**`function Unwrap_Or_Else (R : Result; Default : not null access function return Success_Type) return Success_Type`**
+Lazy counterpart of `Unwrap_Or`: `Default` is called only when `R` is an error.
+Use this when building the default is expensive.
+
+**`function Unwrap_Err (R : Result) return Error_Type`**
+Returns the contained error. Raises `Unwrap_Error` if `R` is `Ok`, and
+`Invalid_Result` if `R` is uninitialized.
+
+**`function Expect (R : Result; Message : String) return Success_Type`**
+Like `Unwrap`, but raises `Unwrap_Error` with `Message`.
+
+**`function Expect_Err (R : Result; Message : String) return Error_Type`**
+Like `Unwrap_Err`, but raises `Unwrap_Error` with `Message` when `R` is `Ok`.
 
 ## Combinators
 
-**`function Map (R : Result; F : Success_Mapper) return Result`**  
-If `R` is success, applies `F` to the value and returns `Ok(F(Value))`.  
-Otherwise propagates the error unchanged.
+**`function Map (R : Result; F : not null access function (Value : Success_Type) return Success_Type) return Result`**
+If `R` is success, returns `Ok (F (Value))`. Otherwise propagates the error
+unchanged.
 
-**`function And_Then (R : Result; F : Success_Binder) return Result`**  
-Chains a fallible operation. If `R` is success, returns `F(Value)`.  
+**`function Map_Err (R : Result; F : not null access function (Error : Error_Type) return Error_Type) return Result`**
+If `R` is an error, returns `Err (F (Error))`. Otherwise returns `R` unchanged.
+
+**`function And_Then (R : Result; F : not null access function (Value : Success_Type) return Result) return Result`**
+Chains a fallible operation. If `R` is success, returns `F (Value)`.
 If `R` is an error, returns the error unchanged (short-circuit).
 
-**`function Or_Else (R : Result; Default : Result) return Result`**  
+**`function Or_Else (R : Result; Default : Result) return Result`**
 If `R` is success, returns `R`. Otherwise returns `Default`.
 
-**`procedure Match (R : Result; Ok_Handler : access procedure (Value : Success_Type); Err_Handler : access procedure (Error : Error_Type))`**  
-Pattern matching on the result.  
-Calls `Ok_Handler` with the success value, or `Err_Handler` with the error.
+**`function Or_Else_Lazy (R : Result; F : not null access function return Result) return Result`**
+Lazy counterpart of `Or_Else`: `F` is called only when `R` is an error.
 
-## Exception
+**`procedure Match (R : Result; Ok_Handler : not null access procedure (Value : Success_Type); Err_Handler : not null access procedure (Error : Error_Type))`**
+Pattern matching on the result. Calls `Ok_Handler` with the success value, or
+`Err_Handler` with the error. Raises `Invalid_Result` for an uninitialized
+`Result` (there is no error value to pass).
 
-- **`Unwrap_Error`** – Raised by `Unwrap` when called on an `Err` result.  
-  All other operations (`Map`, `And_Then`, `Or_Else`, `Match`) are exception‑free.
+## Equality
 
-## License
+**`function "=" (L, R : Result) return Boolean`**
+`Ok = Ok` when the success values are equal; `Err = Err` when the error values
+are equal; `Ok /= Err`. Two uninitialized `Result`s are equal to each other,
+and an uninitialized `Result` never equals an `Err` `Result`. Comparing two
+results that share one payload is O(1).
+
+## Diagnostics
+
+For tests and benchmarks only; not part of the value semantics.
+
+**`function Error_Allocations return Natural`**
+Number of error payloads this instantiation has allocated on the heap.
+
+**`function Payload_Is_Inline (R : Result) return Boolean`**
+`True` when `R` is an error whose payload lives inside the `Result` itself.
+
+## Exceptions
+
+- **`Unwrap_Error`** – raised by `Unwrap`, `Unwrap_Err`, `Expect` and
+  `Expect_Err` when the requested variant is absent. The message says which
+  case was hit, or is the caller's `Message` for `Expect`/`Expect_Err`.
+- **`Invalid_Result`** – raised when an operation needs the error payload and
+  the `Result` has none: an uninitialized object, or `Is_Err_And` / `Match` /
+  `Map_Err` / `Unwrap_Err` on a `Result` that was never given a value.
+
+The combinators (`Map`, `Map_Err`, `And_Then`, `Or_Else`, `Or_Else_Lazy`,
+`Match`, `Is_Ok`, `Is_Err`, `Is_Ok_And`) raise nothing themselves. They do
+propagate exceptions raised by your callbacks, unchanged.
+
+**Exceptions are per-instantiation.** Each instantiation declares its own
+`Unwrap_Error` and `Invalid_Result`, and they are distinct types at runtime.
+Catch the one belonging to the instance you use:
+
+```ada
+exception
+   when Int_Result.Unwrap_Error => ...
+```
+
+A handler for another instance's `Unwrap_Error` will not catch this one.
+
+## Uninitialized results
+
+The discriminants default to the error variant, so:
+
+```ada
+R : Result;              --  an Err result with no error payload
+```
+
+This is deliberate: a forgotten initialization must never look like a success.
+`Is_Err` is `True`, `Unwrap` raises `Unwrap_Error`, and the operations that
+need the payload raise `Invalid_Result` rather than reading a stale one. An
+unconstrained object with default discriminants can still be assigned either
+variant later:
+
+```ada
+R : Result;      --  Err, no payload
+R := Ok (1);     --  fine
+R := Err ("x");  --  fine
+```
+
+# Storage and performance
+
+`Result` is a by-reference composite, so parameters and function results are
+passed by reference and function returns are built in place:
+`R := And_Then (Map (R, F'Access), G'Access)` performs no intermediate copy on
+the success path, and the variant branch is a single flag test. Do not wrap
+`Result` in `access` to "avoid copying" — it does not copy. `Ok`, `Is_Ok`,
+`Is_Err`, `Unwrap`, `Unwrap_Or` and `"="` carry `pragma Inline`; build with
+`-O2`/`-O3` plus `-gnatn` to have them fold into call sites.
+
+## Heap storage (default, `Max_Inline_Error_Size => 0`)
+
+One allocation per `Err`; the payload is reference counted, so **copying an
+error-carrying `Result` allocates nothing**. Rust's `Result<_, Box<E>>` would
+clone or borrow; here the copy shares an immutable payload, which is
+unobservable through this API (there is no way to mutate a payload).
+
+The count is atomic (`System.Atomic_Counters`, a GNAT runtime unit), so
+distinct copies may be used from distinct tasks.
+
+## Inline storage (`Max_Inline_Error_Size => N`, N > 0)
+
+`Err` serializes the error with `'Output` into an N-element buffer inside the
+`Result`; if the image does not fit, it falls back to the heap. Errors kept
+inline cause **no heap traffic at all**:
+
+```ada
+package Small_Result is new Oherr.Result
+  (Integer, String, Max_Inline_Error_Size => 64);
+```
+
+Measured with `tests/oherr_bench.adb` (200_000 iterations, GNAT 16.1, `-O2`,
+x86-64):
+
+| Case | Heap storage | Inline storage (64 B) |
+|------|--------------|------------------------|
+| `Err` + read back | 200_001 allocations | **0 allocations** |
+| per-operation time | ~140 ns | ~148 ns |
+| copy of an `Err` | refcount bump | byte copy |
+
+The reproducible difference is the **allocation count**, not speed: with a
+small 64-byte buffer the serialization and reconstruction cost about what one
+malloc/free costs, and the two strategies' timings were within run-to-run
+noise. Choose inline storage when *not allocating* matters (hard real-time,
+no-heap profiles, allocator contention), not expecting a speedup. A larger N
+trades `Result` size for fewer spills; the harness is there to tune it.
+
+Inline storage has a real semantic cost: `'Output`/`'Input` is a faithful copy
+only for types whose stream attributes preserve value semantics. It is **not**
+sound for controlled types that own resources (the stream image carries access
+values, so reconstruction would alias, not copy) and not for types containing
+tasks. The default heap storage has no such restriction — it copies through the
+type's own assignment.
+
+# Thread safety
+
+`Result` has value semantics. Distinct copies may be used from distinct tasks:
+the payload reference count is atomic, and no other state is shared. As for any
+object with mutable parts, a *single* `Result` object must not be accessed
+concurrently without external synchronization. With inline storage the payload
+is a byte buffer inside the object, so copies share nothing at all.
+
+# Building and testing
+
+```sh
+alr build
+alr test            # builds tests/oherr_tests.gpr and runs the driver
+```
+
+`alr test` runs the actions declared in `alire.toml`; they go through
+`alr exec` so the toolchain is found even when it is not on your PATH.
+
+The driver is self-contained (no framework dependency) and exits non-zero when
+a check fails:
+
+```sh
+gprbuild -P tests/oherr_tests.gpr && ./tests/bin/oherr_tests
+```
+
+`tests/` covers every operation, chain short-circuiting, the uninitialized
+state, per-instance exceptions, local callbacks passed from nested scopes,
+large indefinite payloads, controlled-type copy/finalization, allocation
+counts for both storage strategies, inline spill-over, and copying an error
+payload into another task.
+
+The benchmark is a second main in the same project:
+
+```sh
+./tests/bin/oherr_bench
+```
+
+# Known limitations
+
+* `Map` cannot change the success type (`Map : (Ok T) -> Ok T`). Ada generics
+  cannot express a combinator returning a different instantiation's `Result`;
+  use `And_Then` plus a fresh `Ok` to convert.
+* There is no `Result`-of-`Result` flattening, `Option` bridging, or
+  `?`-style propagation operator: Ada has no expression-level early return
+  that would make `?` read well. Use `And_Then` chains.
+* Named callback types are not exported (see "Main types").
+* Inline storage cannot be used with controlled or task-containing error
+  types; use the default heap storage for those.
+
+# License
 
 Licensed under either of
 
-- MIT license
+- MIT License
 - Apache License, Version 2.0
 
 at your option.

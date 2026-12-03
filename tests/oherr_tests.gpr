@@ -1,0 +1,24 @@
+with "../oherr.gpr";
+--  Standalone test project.  Build and run:
+--     gprbuild -P tests/oherr_tests.gpr && ./tests/bin/oh_err_tests
+--  or simply `alr test`.
+project Oherr_Tests is
+
+   for Source_Dirs use (".");
+   for Object_Dir use "obj/";
+   for Exec_Dir use "bin";
+   for Create_Missing_Dirs use "True";
+   for Main use ("oherr_tests.adb", "oherr_bench.adb");
+
+   package Compiler is
+      --  Warnings-as-errors belong here, not in the library project: this
+      --  build is ours, downstream builds of the library are not.
+      for Default_Switches ("Ada") use
+        ("-gnat2022", "-gnatwa", "-gnatwe", "-gnata", "-gnatVa");
+   end Compiler;
+
+   package Binder is
+      for Switches ("Ada") use ("-Es");
+   end Binder;
+
+end Oherr_Tests;

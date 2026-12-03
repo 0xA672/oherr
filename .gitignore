@@ -3,6 +3,8 @@ lib/
 alire/
 config/
 share/
+tests/obj/
+tests/bin/
 *.ali
 *.o
 *.exe

@@ -5,6 +5,7 @@ config/
 share/
 tests/obj/
 tests/bin/
+.atomcode/
 *.ali
 *.o
 *.exe

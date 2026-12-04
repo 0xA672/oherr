@@ -496,6 +496,9 @@ procedure Oherr_Tests is
                 "an inline payload survives a copy");
       end;
 
+      Check (Inline_Result.Unwrap_Err
+               (Inline_Result.Map_Err (R, Always_Bang'Access)) = "boom!",
+             "Map_Err works on an inline error");
       Check (Inline_Result.Unwrap (Inline_Result.Ok (3)) = 3,
              "Ok works in the inline instantiation");
    end Test_Inline_Storage;
@@ -565,6 +568,8 @@ procedure Oherr_Tests is
              "an uninitialized Result has no inline payload");
       Check (not Payload_Is_Inline (Ok (1)),
              "an Ok Result has no inline payload");
+      Check (not Is_Ok_And (Unset, Is_Big'Access),
+             "Is_Ok_And is False on the absent state");
 
       Check (Map (Unset, Double'Access) = Unset,
              "Map propagates the absent state");
@@ -648,10 +653,11 @@ procedure Oherr_Tests is
              "zero-byte-image errors compare equal");
 
       declare
-         V : constant Nothing := Nothing_Result.Unwrap_Err (R);
-         pragma Unreferenced (V);
+         First_Read  : constant Nothing := Nothing_Result.Unwrap_Err (R);
+         Second_Read : constant Nothing := Nothing_Result.Unwrap_Err (R);
       begin
-         Check (True, "a zero-byte image round-trips");
+         Check (First_Read = Second_Read,
+                "a zero-byte image reads back consistently, twice");
       end;
    end Test_Zero_Byte_Image;
 
@@ -660,21 +666,83 @@ procedure Oherr_Tests is
       Before_Released : constant Natural := Payloads_Released;
    begin
       declare
-         R : constant Result := Err ("payload");
+         R  : constant Result := Err ("payload");
+         R2 : constant Result := R;
       begin
          Check (Payloads_Created = Before_Created + 1,
-                "one payload object created");
+                "one payload object created for two Results");
          Check (Payloads_Released = Before_Released,
-                "the payload stays alive while a Result refers to it");
+                "the payload stays alive while any Result refers to it");
          Check (Unwrap_Err (R) = "payload",
-                "the payload is readable through the Result");
+                "the payload is readable through the original");
+         Check (Unwrap_Err (R2) = "payload",
+                "the payload is readable through the copy");
       end;
 
       --  This is the assertion the controlled-element counters cannot make:
-      --  the payload is actually released when the last reference dies.
+      --  the payload is released exactly once, when the last reference dies.
+      --  A Finalize that released unconditionally would report +2 here.
       Check (Payloads_Released = Before_Released + 1,
-             "the last reference releases the payload (no leak)");
+             "the last reference releases the payload exactly once");
    end Test_Payload_Release;
+
+   procedure Test_Expect_Err is
+   begin
+      --  The Expect forms explain a failure with the caller's message, so an
+      --  uninitialized Result must raise Unwrap_Error with that message, not
+      --  Invalid_Result (which is what the plain Unwrap_Err raises).
+      begin
+         declare
+            Unset : Result;
+            V : constant String := Expect_Err (Unset, "wanted an error");
+            pragma Unreferenced (V);
+         begin
+            Check (False, "Expect_Err on uninitialized (no exception)");
+         end;
+      exception
+         when E : Unwrap_Error =>
+            Check (Ada.Exceptions.Exception_Message (E) = "wanted an error",
+                   "Expect_Err on uninitialized raises Unwrap_Error with the message");
+         when Invalid_Result =>
+            Check (False, "Expect_Err on uninitialized raised Invalid_Result");
+      end;
+   end Test_Expect_Err;
+
+   procedure Test_Payload_Rollback is
+      Before_Created  : constant Natural := Fragile_Result.Payloads_Created;
+      Before_Released : constant Natural := Fragile_Result.Payloads_Released;
+      Got_Boom        : Boolean := False;
+   begin
+      --  Arm the controlled payload so its Adjust raises while Err is copying
+      --  it onto the heap: the control block must be rolled back.
+      Fragile_Armed := True;
+      begin
+         declare
+            R : constant Fragile_Result.Result :=
+              Fragile_Result.Err
+                ((Ada.Finalization.Controlled with Value => 1));
+            pragma Unreferenced (R);
+         begin
+            Check (False, "Err with a raising Adjust (no exception)");
+         end;
+      exception
+         when Fragile_Boom =>
+            Got_Boom := True;
+      end;
+      Fragile_Armed := False;
+
+      Check (Got_Boom, "an exception during payload allocation propagates");
+      Check (Fragile_Result.Payloads_Created = Before_Created,
+             "a failed Err counts no payload");
+      Check (Fragile_Result.Payloads_Released = Before_Released,
+             "a failed Err leaves nothing to release");
+
+      --  The instantiation is still usable afterwards.
+      Check (Fragile_Result.Unwrap_Err
+               (Fragile_Result.Err
+                  ((Ada.Finalization.Controlled with Value => 2))).Value = 2,
+             "the instantiation still works after a failed allocation");
+   end Test_Payload_Rollback;
 
 begin
    Test_Constructors;
@@ -700,6 +768,13 @@ begin
    Test_Inline_Exact_Capacity;
    Test_Zero_Byte_Image;
    Test_Payload_Release;
+   Test_Expect_Err;
+   Test_Payload_Rollback;
+
+   --  Whole-run leak check: every payload this instantiation created must
+   --  have been released by now, since no Result outlives the test below.
+   Check (Payloads_Created = Payloads_Released,
+          "every payload created by the run was released");
 
    Put_Line ("Checks:" & Natural'Image (Checks)
              & "  Failures:" & Natural'Image (Failures));

@@ -180,7 +180,11 @@ Returns the contained error. Raises `Unwrap_Error` if `R` is `Ok`, and
 Like `Unwrap`, but raises `Unwrap_Error` with `Message`.
 
 **`function Expect_Err (R : Result; Message : String) return Error_Type`**
-Like `Unwrap_Err`, but raises `Unwrap_Error` with `Message` when `R` is `Ok`.
+Like `Unwrap_Err`, but the caller's `Message` is what a reader sees. Raises
+`Unwrap_Error` with `Message` both for an `Ok` result **and** for an
+uninitialized one — unlike `Unwrap_Err`, which raises `Invalid_Result` for the
+uninitialized state. The `Expect` forms exist to explain a failure, so they
+always use the caller's message.
 
 ## Combinators
 
@@ -292,8 +296,9 @@ are passed by reference and function returns are built in place:
 `R := And_Then (Map (R, F'Access), G'Access)` performs no intermediate copy on
 the success path, and the variant branch is a single flag test. Do not wrap
 `Result` in `access` to "avoid copying" — it does not copy. `Ok`, `Is_Ok`,
-`Is_Err`, `Unwrap`, `Unwrap_Or` and `"="` carry `pragma Inline`; build with
-`-O2`/`-O3` plus `-gnatn` to have them fold into call sites.
+`Is_Err`, `Unwrap`, `Unwrap_Or` and `"="` carry `pragma Inline`; add `-gnatn`
+(and `-O2`/`-O3`) in your own build to have them fold into call sites. The
+figures below were measured with `-O2` and without `-gnatn`.
 
 ## Heap storage (default, `Max_Inline_Error_Size => 0`)
 
@@ -318,6 +323,10 @@ concurrently.
 `Err` serializes the error with `'Output` into an N-element buffer inside the
 `Result`; if the image does not fit, it falls back to the heap. Errors kept
 inline cause **no heap traffic at all**:
+
+The heap strategy never serializes anything, so with the default
+`Max_Inline_Error_Size => 0` an `Error_Type`'s stream attributes are never
+invoked (and need not behave well).
 
 ```ada
 package Small_Result is new Oherr.Result
@@ -382,11 +391,13 @@ a check fails:
 gprbuild -P tests/oherr_tests.gpr && ./tests/bin/oherr_tests
 ```
 
-`tests/` covers every operation, chain short-circuiting, the uninitialized
-state, per-instance exceptions, local callbacks passed from nested scopes,
-large indefinite payloads, controlled-type copy/finalization, allocation
-counts for both storage strategies, inline spill-over, and copying an error
-payload into another task.
+`tests/` exercises every public operation, chain short-circuiting, the
+uninitialized state, per-instance exceptions, local callbacks passed from
+nested scopes, large indefinite payloads, controlled-type copy and
+finalization, allocation counts and release accounting for both storage
+strategies, inline spill-over, the allocation rollback when a payload copy
+raises, and copying an error payload into another task. It ends with a
+whole-run check that every payload created was released.
 
 The benchmark is a second main in the same project. The test project pins
 `-O2` (gprbuild does not rebuild when only command-line switches change, so a

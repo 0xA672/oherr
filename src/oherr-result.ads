@@ -117,8 +117,8 @@ package Oherr.Result is
 
    --  Ok = Ok when the success values are equal; Err = Err when the error
    --  values are equal; Ok /= Err.  Two uninitialized Results are equal, and
-   --  an uninitialized Result never equals an Err Result.  An error stored
-   --  inline and the same error stored on the heap compare equal.
+   --  an uninitialized Result never equals an Err Result.  Equality is by
+   --  value, never by storage representation.
    overriding function "=" (L, R : Result) return Boolean;
 
    ----------------

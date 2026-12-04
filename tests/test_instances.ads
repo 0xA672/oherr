@@ -50,7 +50,22 @@ package Test_Instances is
    --  Inline capacity exactly one Integer image wide, so the image fits with
    --  zero slack.
    package Exact_Result is new Oherr.Result
-     (Integer, Integer, Max_Inline_Error_Size => Integer'Size / 8);
+     (Integer, Integer, Max_Inline_Error_Size => (Integer'Size + 7) / 8);
+
+   --  A controlled error type whose Adjust can be armed to raise, so the
+   --  allocation rollback path in Error_Of/To_Payload can be exercised: a
+   --  failing Err must not count a payload and must not leak the block.
+   type Fragile is new Ada.Finalization.Controlled with record
+      Value : Integer := 0;
+   end record;
+
+   overriding procedure Finalize (X : in out Fragile);
+   overriding procedure Adjust   (X : in out Fragile);
+
+   Fragile_Armed : Boolean := False;
+   Fragile_Boom  : exception;
+
+   package Fragile_Result is new Oherr.Result (Integer, Fragile);
 
    --  An error type whose 'Output writes no bytes at all.
    type Nothing is null record;

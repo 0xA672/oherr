@@ -8,7 +8,8 @@
 Requires an Ada 2012 (or later) compiler. The library calls GNAT's runtime
 unit `System.Atomic_Counters` for its atomic reference count, so GNAT is
 required today; everything else is standard Ada. Developed and tested with
-GNAT 16.1 (library at Ada 2012, test project in `-gnat2022` mode).
+GNAT 16.1, with both the library and the test project built at the Ada 2012
+language level (`-gnat12`).
 
 # Usage – Instantiation
 
@@ -110,9 +111,8 @@ enforces or relies on:
 
 | Rule | Why |
 |------|-----|
-| `Success_Type` must be **definite** | It is held in a plain record component. An indefinite actual (e.g. `String`) is rejected when that component is elaborated, not cleanly at instantiation. |
-| `Error_Type` may be **indefinite** (e.g. `String`), but must be **non-limited** | It is stored behind an access value, and inline storage needs `'Output`/`'Input`. |
-| Avoid task- or protected-containing error types | Payload copies and `'Output`/`'Input` are not defined sensibly for them. |
+| `Success_Type` must be **definite** | The formal is a definite private type, so an indefinite actual (e.g. `String`) is rejected at instantiation by RM 12.5.1(6). |
+| `Error_Type` may be **indefinite** (e.g. `String`), but must be **non-limited** | It is stored behind an access value, and inline storage needs `'Output`/`'Input`. A record containing a task or a protected object is limited, so it is rejected at instantiation (RM 12.5.1(16)) — it cannot be used in either storage strategy. |
 
 ## Main types
 
@@ -228,7 +228,11 @@ payload costs two allocations: a control block and the element object.
 
 **`function Payloads_Released return Natural`**
 Number of payloads freed again, i.e. payloads whose reference count reached
-zero. `Payloads_Created - Payloads_Released` is the number still alive.
+zero.
+
+Both counters are atomic and wrap modulo 2**31, so use them as deltas within a
+run (`Created - Released` is the number alive only until the wrap). They are
+diagnostics, not part of the value semantics.
 
 **`function Payload_Is_Inline (R : Result) return Boolean`**
 `True` when `R` is an error whose payload lives inside the `Result` itself.
@@ -325,9 +329,12 @@ x86-64). Each case reports its own payload-allocation count:
 
 | Case | Heap storage | Inline storage (64 B) |
 |------|--------------|------------------------|
-| `Err` + read back | 82 ns/op, 200_000 payloads (400_000 mallocs) | 99 ns/op, **0 allocations** |
-| copy of an `Err` | 27 ns/op, 0 allocations | 12 ns/op, 0 allocations |
-| `Ok` + `Map` + `And_Then` | 72 ns/op, 0 allocations | — |
+| `Err` + read back | ~74 ns/op, 200 000 payloads (2 mallocs each) | ~97 ns/op, **0 allocations** |
+| copy of an `Err` | ~23 ns/op, 0 allocations | ~13 ns/op, 0 allocations |
+| `Ok` + `Map` + `And_Then` | ~70 ns/op, 0 allocations | — |
+
+The harness prints each case as `<label>: <ns> ns/op <n> allocs`, where `n` is
+`Payloads_Created` for that case (payloads, not malloc calls).
 
 The reproducible difference is the **allocation count**, not speed: constructing
 and reading back a small error through `'Output`/`'Input` costs slightly more
@@ -347,10 +354,13 @@ type's own assignment.
 
 `Result` has value semantics. Distinct copies may be used from distinct tasks:
 the payload reference count and the diagnostic counters are atomic, and no
-other state is shared, so building and copying errors concurrently is safe. As
-for any object with mutable parts, a *single* `Result` object must not be
-accessed concurrently without external synchronization. With inline storage the
-payload is a byte buffer inside the object, so copies share nothing at all.
+other state is shared, so building and copying errors concurrently is safe —
+provided your own `Success_Type` and `Error_Type` are safe to copy and finalize
+concurrently on distinct objects, since the library calls their `Adjust` and
+`Finalize` on the copying paths. As for any object with mutable parts, a
+*single* `Result` object must not be accessed concurrently without external
+synchronization. With inline storage the payload is a byte buffer inside the
+object, so copies share nothing at all.
 
 # Building and testing
 
@@ -378,12 +388,12 @@ large indefinite payloads, controlled-type copy/finalization, allocation
 counts for both storage strategies, inline spill-over, and copying an error
 payload into another task.
 
-The benchmark is a second main in the same project; build it with the
-optimization level you care about, since the default project switches do not
-set one:
+The benchmark is a second main in the same project. The test project pins
+`-O2` (gprbuild does not rebuild when only command-line switches change, so a
+benchmark left "up to date" would silently measure unoptimized code):
 
 ```sh
-gprbuild -P tests/oherr_tests.gpr -cargs -O2
+gprbuild -P tests/oherr_tests.gpr
 ./tests/bin/oherr_bench
 ```
 
@@ -396,8 +406,10 @@ gprbuild -P tests/oherr_tests.gpr -cargs -O2
   `?`-style propagation operator: Ada has no expression-level early return
   that would make `?` read well. Use `And_Then` chains.
 * Named callback types are not exported (see "Main types").
-* Inline storage cannot be used with controlled or task-containing error
-  types; use the default heap storage for those.
+* Inline storage cannot be used with controlled error types that own
+  resources; use the default heap storage for those. A task- or
+  protected-containing error type is limited, so it is rejected at
+  instantiation in either strategy.
 
 # License
 

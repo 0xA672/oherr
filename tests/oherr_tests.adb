@@ -391,7 +391,7 @@ procedure Oherr_Tests is
    --------------------------
 
    procedure Test_Large_Payload is
-      Big : constant String (1 .. 4096) := [others => 'x'];
+      Big : constant String (1 .. 4096) := (others => 'x');
    begin
       Check (Unwrap_Err (Err (Big)) = Big, "large indefinite error round-trips");
       Check (Err (Big) = Err (Big), "large error equality");
@@ -501,7 +501,7 @@ procedure Oherr_Tests is
    end Test_Inline_Storage;
 
    procedure Test_Inline_Spill is
-      Big    : constant String (1 .. 4096) := [others => 'y'];
+      Big    : constant String (1 .. 4096) := (others => 'y');
       Before : constant Natural := Inline_Result.Payloads_Created;
       R      : constant Inline_Result.Result := Inline_Result.Err (Big);
    begin
@@ -656,26 +656,24 @@ procedure Oherr_Tests is
    end Test_Zero_Byte_Image;
 
    procedure Test_Payload_Release is
-      Before_Alloc   : constant Natural := String_Payloads.Allocations;
-      Before_Release : constant Natural := String_Payloads.Releases;
+      Before_Created  : constant Natural := Payloads_Created;
+      Before_Released : constant Natural := Payloads_Released;
    begin
       declare
-         P : constant String_Payloads.Payload :=
-           String_Payloads.To_Payload ("payload");
-         Q : constant String_Payloads.Payload := P;
+         R : constant Result := Err ("payload");
       begin
-         Check (String_Payloads.Allocations = Before_Alloc + 1,
-                "one payload object allocated");
-         Check (String_Payloads.Releases = Before_Release,
-                "the block stays alive while a copy exists");
-         Check (String_Payloads.Element (Q) = "payload",
-                "the shared payload is readable through a copy");
+         Check (Payloads_Created = Before_Created + 1,
+                "one payload object created");
+         Check (Payloads_Released = Before_Released,
+                "the payload stays alive while a Result refers to it");
+         Check (Unwrap_Err (R) = "payload",
+                "the payload is readable through the Result");
       end;
 
       --  This is the assertion the controlled-element counters cannot make:
-      --  the block is actually released when the last reference dies.
-      Check (String_Payloads.Releases = Before_Release + 1,
-             "the last reference releases the block (no leak)");
+      --  the payload is actually released when the last reference dies.
+      Check (Payloads_Released = Before_Released + 1,
+             "the last reference releases the payload (no leak)");
    end Test_Payload_Release;
 
 begin

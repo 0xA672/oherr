@@ -1,26 +1,29 @@
+with Ada.Finalization;
 with Ada.Streams;
-with Oherr.Refcounted;
+with System.Atomic_Counters;
 
 --  A Rust-style Result type for Ada.
 --
 --  Contract notes (enforced by the compiler or by this documentation):
---    * Success_Type must be a definite type.  Ada cannot spell "definite
---      private", so an indefinite actual (e.g. String) is rejected when the
---      Value component is elaborated, not at the generic instantiation.
---    * Error_Type may be indefinite (e.g. String), but must be non-limited.
---    * Avoid task- or protected-containing error types.
+--    * Success_Type must be a definite subtype.  The formal is a definite
+--      private type, so RM 12.5.1(6) rejects an indefinite actual (e.g.
+--      String) at the instantiation.
+--    * Error_Type may be indefinite (e.g. String), but must be non-limited:
+--      the formal is a non-limited private type, so RM 12.5.1(16) rejects a
+--      limited actual (any record containing a task or a protected object)
+--      at the instantiation.  Such a type cannot be used at all here.
 --    * Callbacks are anonymous access-to-subprogram parameters, so local
 --      subprograms (closures over the enclosing scope) are legal callers.
 --    * Exceptions are per-instantiation: catch Instance.Unwrap_Error.
 --    * Max_Inline_Error_Size = 0 (the default) keeps every error on the heap,
---      behind a reference count: one allocation per Err, none per copy.
---      A positive value stores errors up to that many stream elements
---      (bytes) inside the Result itself, and only spills larger ones to the
---      heap; such an Err does not allocate at all.  Inline storage serializes
---      through 'Output/'Input, so it is only sound for error types whose
---      stream attributes preserve value semantics: it is NOT for controlled
---      types that own resources, nor for types containing tasks.  The
---      default (heap) storage has no such restriction.
+--      behind a reference count: two allocations per Err (control block plus
+--      element), none per copy.  A positive value stores errors up to that
+--      many stream elements (bytes) inside the Result itself and only spills
+--      larger ones to the heap, so such an Err does not allocate at all.
+--      Inline storage serializes through 'Output/'Input, so it is only sound
+--      for error types whose stream attributes preserve value semantics: it
+--      is NOT for controlled types that own resources.  The default (heap)
+--      storage has no such restriction.
 generic
    type Success_Type is private;
    type Error_Type (<>) is private;
@@ -126,11 +129,12 @@ package Oherr.Result is
    function Payloads_Created return Natural;
    --  Number of error payloads allocated on the heap by this instantiation.
    --  A heap payload costs two allocations: a control block and the element.
+   --  Atomic, and wraps modulo 2**31: use it as a delta within a run.
 
    function Payloads_Released return Natural;
    --  Number of error payloads freed again, i.e. payloads whose reference
-   --  count reached zero.  Payloads_Created - Payloads_Released is the
-   --  number still alive.
+   --  count reached zero.  Atomic, wrapping like Payloads_Created; the
+   --  difference is the number alive only until the wrap.
 
    function Payload_Is_Inline (R : Result) return Boolean;
    --  True when R is an error whose payload lives inside the Result.
@@ -144,7 +148,39 @@ package Oherr.Result is
 
 private
 
-   package Payloads is new Oherr.Refcounted (Error_Type);
+   ----------------
+   --  Error storage
+   ----------------
+   --  A payload is one control block (atomic reference count plus element
+   --  pointer) and one element object, so a heap-stored Err costs two
+   --  allocations.  Ada cannot put an indefinite element inside the control
+   --  block, because a record component needs a definite subtype.
+   --
+   --  Why not Ada.Containers.Indefinite_Holders: its Holder deep-copies the
+   --  payload on every Adjust, so every copy of an error-carrying Result
+   --  allocated and freed a payload copy.  Here a copy only bumps the atomic
+   --  count: copying an error Result is allocation-free and O(1) on every
+   --  platform, instead of only where GNAT substitutes its reference-counted
+   --  holder.
+
+   type Element_Access is access Error_Type;
+
+   type Block;
+   type Block_Access is access Block;
+
+   type Payload is new Ada.Finalization.Controlled with record
+      Ref : Block_Access := null;
+   end record;
+
+   overriding procedure Adjust   (P : in out Payload);
+   overriding procedure Finalize (P : in out Payload);
+
+   type Block is record
+      Count : System.Atomic_Counters.Atomic_Counter;
+      --  Atomic and initialized to one, so the allocating reference owns the
+      --  block from the start.
+      Value : Element_Access;
+   end record;
 
    type Storage_Site is (Absent, In_Line, Spilled);
 
@@ -167,7 +203,7 @@ private
                   Data   : Ada.Streams.Stream_Element_Array
                              (1 .. Max_Inline_Error_Size);
                when Spilled =>
-                  Heap : Payloads.Payload;
+                  Heap : Payload;
             end case;
       end case;
    end record;

@@ -3,7 +3,6 @@
 --  the access types -- the case that used to be illegal with named
 --  access-to-subprogram formal types (review finding C1).
 with Ada.Finalization;
-with Oherr.Refcounted;
 with Oherr.Result;
 
 package Test_Instances is
@@ -58,8 +57,5 @@ package Test_Instances is
 
    package Nothing_Result is new Oherr.Result
      (Integer, Nothing, Max_Inline_Error_Size => 8);
-
-   --  The storage unit itself, for release accounting.
-   package String_Payloads is new Oherr.Refcounted (String);
 
 end Test_Instances;

@@ -1,7 +1,80 @@
+with Ada.Unchecked_Deallocation;
+
 --  Ada.Streams is already withed by the spec.
 package body Oherr.Result is
 
    use Ada.Streams;
+   use type System.Atomic_Counters.Atomic_Unsigned;
+
+   -----------------
+   --  Error storage
+   -----------------
+
+   procedure Free_Element is
+     new Ada.Unchecked_Deallocation (Error_Type, Element_Access);
+
+   procedure Free_Block is
+     new Ada.Unchecked_Deallocation (Block, Block_Access);
+
+   --  Diagnostics.  Both are atomic: Err can be called concurrently from
+   --  several tasks even though a single Result object cannot.  They wrap
+   --  modulo 2**31, so callers use them as deltas.
+   Allocated : aliased System.Atomic_Counters.Atomic_Unsigned := 0;
+   Released  : aliased System.Atomic_Counters.Atomic_Unsigned := 0;
+
+   Half : constant System.Atomic_Counters.Atomic_Unsigned := 2 ** 31;
+
+   function To_Payload (E : Error_Type) return Payload is
+      Ref : Block_Access := new Block;
+   begin
+      begin
+         --  The qualified expression is what lets an indefinite Error_Type
+         --  (e.g. String) be allocated with its own bounds.
+         Ref.Value := new Error_Type'(E);
+      exception
+         when others =>
+            --  Without this, a failing element allocation or a failing
+            --  Adjust during the copy would leak the control block.
+            Free_Block (Ref);
+            Ref := null;
+            raise;
+      end;
+
+      System.Atomic_Counters.Increment (Allocated);
+
+      return (Ada.Finalization.Controlled with Ref => Ref);
+   end To_Payload;
+
+   overriding procedure Adjust (P : in out Payload) is
+   begin
+      if P.Ref /= null then
+         System.Atomic_Counters.Increment (P.Ref.Count);
+      end if;
+   end Adjust;
+
+   overriding procedure Finalize (P : in out Payload) is
+   begin
+      --  Decrement returns True when the count reaches zero, i.e. when this
+      --  is the last reference.  Freeing here keeps the element alive for as
+      --  long as any copy refers to it.
+      if P.Ref /= null
+        and then System.Atomic_Counters.Decrement (P.Ref.Count)
+      then
+         Free_Element (P.Ref.Value);
+         Free_Block (P.Ref);
+         P.Ref := null;
+         System.Atomic_Counters.Increment (Released);
+      end if;
+   end Finalize;
+
+   function Element (P : Payload) return Error_Type is
+   begin
+      if P.Ref = null then
+         raise Constraint_Error with "Oherr: absent payload";
+      end if;
+
+      return P.Ref.Value.all;
+   end Element;
 
    -----------------------
    --  Inline serialization
@@ -116,7 +189,7 @@ package body Oherr.Result is
       if Max_Inline_Error_Size = 0 then
          return (Success => False,
                  Site    => Spilled,
-                 Heap    => Payloads.To_Payload (Error));
+                 Heap    => To_Payload (Error));
       end if;
 
       declare
@@ -138,7 +211,7 @@ package body Oherr.Result is
 
       return (Success => False,
               Site    => Spilled,
-              Heap    => Payloads.To_Payload (Error));
+              Heap    => To_Payload (Error));
    end Err;
 
    -------------
@@ -155,7 +228,7 @@ package body Oherr.Result is
               "Oherr: Result holds no error value (it was never initialized)";
 
          when Spilled =>
-            return Payloads.Element (R.Heap);
+            return Element (R.Heap);
 
          when In_Line =>
             declare
@@ -258,7 +331,12 @@ package body Oherr.Result is
 
    function Expect_Err (R : Result; Message : String) return Error_Type is
    begin
-      if R.Success then
+      --  Symmetric with Expect: the Expect forms exist to explain a failure,
+      --  so whenever there is no error to hand back -- an Ok result or an
+      --  uninitialized one -- the caller's Message is what the reader sees,
+      --  as Unwrap_Error.  The plain extractors are the ones that signal
+      --  Invalid_Result for the uninitialized state.
+      if R.Success or else not Has_Payload (R) then
          raise Unwrap_Error with Message;
       end if;
 
@@ -366,9 +444,11 @@ package body Oherr.Result is
    --  Diagnostics
    -----------------
 
-   function Payloads_Created return Natural is (Payloads.Allocations);
+   function Payloads_Created return Natural is
+     (Natural (Allocated mod Half));
 
-   function Payloads_Released return Natural is (Payloads.Releases);
+   function Payloads_Released return Natural is
+     (Natural (Released mod Half));
 
    function Payload_Is_Inline (R : Result) return Boolean is
      (R.Site = In_Line);

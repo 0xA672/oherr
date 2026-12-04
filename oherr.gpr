@@ -21,13 +21,16 @@ project Oherr is
    for Library_Kind use Library_Type;
 
    package Compiler is
+      --  -gnat12 pins the documented Ada 2012 language level instead of
+      --  inheriting whatever the compiler defaults to, so a 2022-only
+      --  construct cannot sneak into the library unnoticed.
       --  -gnatwa is a library-hygiene floor, not a style preference.  Note
       --  that -gnatwe is deliberately NOT set here: users compile this
       --  library from source, and promoting a future GNAT warning to an
       --  error would break their builds.  Warnings-as-errors are enforced
       --  in tests/oherr_tests.gpr instead.
       for Default_Switches ("Ada") use
-        Oherr_Config.Ada_Compiler_Switches & ("-gnatwa");
+        Oherr_Config.Ada_Compiler_Switches & ("-gnat12", "-gnatwa");
    end Compiler;
 
    package Binder is
